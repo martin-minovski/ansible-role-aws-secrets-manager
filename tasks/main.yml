@@ -1,0 +1,99 @@
+---
+- name: Ensure Ansible version is 2.14 or higher
+  ansible.builtin.assert:
+    that:
+      - ansible_version.full is version('2.14', '>=')
+    fail_msg: "This role requires Ansible 2.14 or higher. Current version is {{ ansible_version.full }}."
+    quiet: true
+
+- name: required_vaults must be defined as mapping
+  ansible.builtin.assert:
+    that:
+      - required_vaults is defined
+      - required_vaults is mapping
+      - required_vaults | length > 0
+    fail_msg: >-
+      required_vaults must be a non-empty dict mapping vault names to lists of
+      required key names.
+
+- name: aws_vaults must be defined and be a mapping
+  ansible.builtin.assert:
+    that:
+      - aws_vaults is defined
+      - aws_vaults is mapping
+    fail_msg: >-
+      aws_vaults is missing or not a dict.
+      Run this playbook via scripts/ansible-playbook.sh, not directly.
+
+- name: required vaults are present
+  ansible.builtin.assert:
+    that: item in aws_vaults
+    fail_msg: >-
+      Vault '{{ item }}' was not returned by AWS Secrets Manager.
+      Check the secret name and your AWS credentials.
+  loop: "{{ required_vaults | list }}"
+
+- name: required keys are present
+  ansible.builtin.assert:
+    # 'in' on a dict checks keys only — never touches values, safe to log
+    that: item[1] in aws_vaults[item[0].key]
+    fail_msg: >-
+      Key '{{ item[1] }}' is missing from vault '{{ item[0].key }}'.
+      Add the key to the secret's JSON in AWS Secrets Manager.
+  loop: "{{ required_vaults | dict2items | subelements('value') }}"
+  loop_control:
+    label: "{{ item[0].key }}.{{ item[1] }}"
+
+- name: required keys are non-empty
+  ansible.builtin.assert:
+    that: (aws_vaults[item[0].key][item[1]] | length) > 0
+    fail_msg: "Key '{{ item[1] }}' in vault '{{ item[0].key }}' is present but empty."
+  loop: "{{ required_vaults | dict2items | subelements('value') }}"
+  loop_control:
+    label: "{{ item[0].key }}.{{ item[1] }}"
+  no_log: true
+
+# ── expand_vaults (optional) ────────────────────────────────────────────────
+# Every vault named in expand_vaults must also appear in required_vaults so
+# that its keys have already been validated above.
+
+- name: expand_vaults entries must be declared in required_vaults
+  ansible.builtin.assert:
+    that: item in required_vaults
+    fail_msg: >-
+      '{{ item }}' appears in expand_vaults but is not declared in
+      required_vaults. Add it to required_vaults so its keys are validated
+      before promotion.
+  loop: "{{ expand_vaults }}"
+  when: expand_vaults is defined
+
+# Build the merged dict by iterating expand_vaults in order.
+# dict(keys | zip(values)) constructs a sub-dict for each vault; combine()
+# merges it into the accumulator — later vaults overwrite earlier ones on
+# collision, giving last-write-wins semantics matching list order.
+
+- name: merge expanded vault keys
+  ansible.builtin.set_fact:
+    _vault_expanded: >-
+      {{
+        _vault_expanded | default({}) | combine(
+          dict(
+            required_vaults[item] | zip(
+              required_vaults[item] | map('extract', aws_vaults[item])
+            )
+          )
+        )
+      }}
+  loop: "{{ expand_vaults }}"
+  when: expand_vaults is defined
+  no_log: true
+
+# Promote all collected keys into the Ansible var space.
+# set_fact: "{{ dict }}" does not unpack in modern Ansible; loop dict2items instead.
+
+- name: promote expanded vars into ansible var space
+  ansible.builtin.set_fact:
+    "{{ item.key }}": "{{ item.value }}"
+  loop: "{{ _vault_expanded | dict2items }}"
+  when: _vault_expanded is defined
+  no_log: true
