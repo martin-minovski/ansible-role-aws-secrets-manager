@@ -52,6 +52,7 @@
   loop_control:
     label: "{{ item[0].key }}.{{ item[1] }}"
   no_log: true
+  when: empty_secrets_prohibited | bool
 
 # ── expand_vaults (optional) ────────────────────────────────────────────────
 # Every vault named in expand_vaults must also appear in required_vaults so
